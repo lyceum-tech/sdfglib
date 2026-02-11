@@ -88,6 +88,14 @@ bool MaxPoolNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Anal
         out_syms.push_back(indvar);
     }
 
+    // Initialize output to -INFINITY before max-reduction
+    {
+        auto& init_block = builder.add_block(*last_scope, {}, block.debug_info());
+        auto& Y_init = builder.add_access(init_block, Y_name, block.debug_info());
+        auto& neg_inf_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"-INFINITY"}, block.debug_info());
+        builder.add_computational_memlet(init_block, neg_inf_tasklet, "_out", Y_init, out_subset, oedge_Y->base_type(), block.debug_info());
+    }
+
     // Kernel reduction loops
     structured_control_flow::For *last_for = nullptr;
     std::vector<symbolic::Expression> kernel_syms;

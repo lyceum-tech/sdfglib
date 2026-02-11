@@ -51,108 +51,165 @@ bool LogSoftmaxNode::expand(builder::StructuredSDFGBuilder &builder, analysis::A
     auto &new_sequence = builder.add_sequence_before(parent, block, block.debug_info()).first;
     structured_control_flow::Sequence *last_scope = &new_sequence;
 
-    // Create maps over output subset dims (parallel dims)
+    // Create maps over output dims, skipping the reduction axis
     data_flow::Subset domain_begin = oedge_output->begin_subset();
     data_flow::Subset domain_end = oedge_output->end_subset();
+    size_t rank = domain_begin.size();
+    size_t resolved_axis = axis_ >= 0
+        ? static_cast<size_t>(axis_)
+        : rank + axis_;
 
-    std::vector<symbolic::Expression> loop_syms;
-    structured_control_flow::Map *last_map = nullptr;
-    for (size_t d = 0; d < domain_begin.size(); ++d) {
+    std::vector<symbolic::Expression> full_subset(rank);
+    for (size_t d = 0; d < rank; ++d) {
+        if (d == resolved_axis) continue;
         std::string indvar_str = builder.find_new_name("_i");
         builder.add_container(indvar_str, types::Scalar(types::PrimitiveType::UInt64));
         auto indvar = symbolic::symbol(indvar_str);
-        auto init = domain_begin[d];
-        auto update = symbolic::add(indvar, symbolic::one());
-        auto cond = symbolic::Lt(indvar, symbolic::add(domain_end[d], symbolic::one()));
-        last_map = &builder.add_map(
-            *last_scope,
-            indvar,
-            cond,
-            init,
-            update,
-            structured_control_flow::ScheduleType_Sequential,
-            {},
-            block.debug_info()
+        auto &map = builder.add_map(
+            *last_scope, indvar,
+            symbolic::Lt(indvar, symbolic::add(domain_end[d], symbolic::one())),
+            domain_begin[d], symbolic::add(indvar, symbolic::one()),
+            structured_control_flow::ScheduleType_Sequential, {}, block.debug_info()
         );
-        last_scope = &last_map->root();
-        loop_syms.push_back(indvar);
+        last_scope = &map.root();
+        full_subset[d] = indvar;
     }
-    
-    // Initialize temp variable to zero
-    std::string temp_name = builder.find_new_name("_tmp");
-    std::string temp_name2 = builder.find_new_name("_tmp");
+
+    // Temp variables: sum_exp, max_val, shifted
     types::Scalar temp_type(types::PrimitiveType::Float);
-    builder.add_container(temp_name, temp_type);
-    builder.add_container(temp_name2, temp_type);
-    
-    auto &init_block = builder.add_block(*last_scope);
-    auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
-    auto &tmp_access_init = builder.add_access(init_block, temp_name);
-    builder.add_computational_memlet(init_block, init_tasklet, "_out", tmp_access_init, {}, temp_type);
+    std::string sum_name = builder.find_new_name("_sum");
+    builder.add_container(sum_name, temp_type);
+    std::string max_name = builder.find_new_name("_max");
+    builder.add_container(max_name, temp_type);
+    std::string shifted_name = builder.find_new_name("_shifted");
+    builder.add_container(shifted_name, temp_type);
+    std::string exp_tmp_name = builder.find_new_name("_exp_tmp");
+    builder.add_container(exp_tmp_name, temp_type);
+    std::string log_sum_name = builder.find_new_name("_log_sum");
+    builder.add_container(log_sum_name, temp_type);
 
-    // add reduction for loop
-    symbolic::Expression red_begin;
-    symbolic::Expression red_end;
-    if (axis_ >= 0) {
-        red_begin = iedge_input->begin_subset()[axis_];
-        red_end = iedge_input->end_subset()[axis_];
-    } else {
-        red_begin = iedge_input->begin_subset().back();
-        red_end = iedge_input->end_subset().back();
+    // Reduction axis bounds
+    auto red_begin = iedge_input->begin_subset()[resolved_axis];
+    auto red_end = iedge_input->end_subset()[resolved_axis];
+
+    // === Phase 1: Find max along reduction axis ===
+    {
+        auto &init_block = builder.add_block(*last_scope);
+        auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"-INFINITY"});
+        auto &max_init = builder.add_access(init_block, max_name);
+        builder.add_computational_memlet(init_block, init_tasklet, "_out", max_init, {}, temp_type);
     }
-    std::string red_name = builder.find_new_name("_i");
-    builder.add_container(red_name, types::Scalar(types::PrimitiveType::UInt64));
-    auto red_indvar = symbolic::symbol(red_name);
-    auto red_init = red_begin;
-    auto red_update = symbolic::add(red_indvar, symbolic::one());
-    auto red_cond = symbolic::Lt(red_indvar, symbolic::add(red_end, symbolic::one()));
-    auto red_map = &builder.add_for(
-        *last_scope,
-        red_indvar,
-        red_cond,
-        red_init,
-        red_update,
-        {},
-        block.debug_info()
-    );
+    {
+        std::string max_red_name = builder.find_new_name("_i");
+        builder.add_container(max_red_name, types::Scalar(types::PrimitiveType::UInt64));
+        auto max_red_indvar = symbolic::symbol(max_red_name);
+        auto &max_for = builder.add_for(
+            *last_scope, max_red_indvar,
+            symbolic::Lt(max_red_indvar, symbolic::add(red_end, symbolic::one())),
+            red_begin, symbolic::add(max_red_indvar, symbolic::one()),
+            {}, block.debug_info()
+        );
+        auto &max_block = builder.add_block(max_for.root());
+        auto &input_acc = builder.add_access(max_block, input_name);
+        auto &max_in = builder.add_access(max_block, max_name);
+        auto &max_out = builder.add_access(max_block, max_name);
 
-    // Create innermost block
-    auto &code_block = builder.add_block(red_map->root());
-    
-    // Create access nodes for input and output
-    auto &input_access = builder.add_access(code_block, input_name);
-    auto &tmp2_access = builder.add_access(code_block, temp_name2);
-    auto &tmp_access_out = builder.add_access(code_block, temp_name);
-    auto &tmp_access_in = builder.add_access(code_block, temp_name2);
-    
-    // Create index expressions for input and output
-    std::vector<symbolic::Expression> input_subset = loop_syms;
-    
-    // Replace the reduction axis index with the reduction variable for input
-    if (axis_ >= 0 && axis_ < static_cast<int>(input_subset.size())) {
-        input_subset.insert(input_subset.begin() + axis_, red_indvar);
-    } else if (axis_ < 0) {
-        input_subset.push_back(red_indvar);
+        full_subset[resolved_axis] = max_red_indvar;
+        std::vector<symbolic::Expression> input_subset(full_subset.begin(), full_subset.end());
+
+        auto &max_tasklet = builder.add_tasklet(max_block, data_flow::TaskletCode::max, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(max_block, max_in, max_tasklet, "_in1", {}, temp_type);
+        builder.add_computational_memlet(max_block, input_acc, max_tasklet, "_in2", input_subset, iedge_input->base_type());
+        builder.add_computational_memlet(max_block, max_tasklet, "_out", max_out, {}, temp_type);
     }
-    
-    // Compute exponential
-    auto &exp_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::expf, "_out", {"_in"});
-    builder.add_computational_memlet(code_block, input_access, exp_tasklet, "_in", input_subset, iedge_input->base_type());
-    builder.add_computational_memlet(code_block, exp_tasklet, "_out", tmp2_access, {}, temp_type);
-    
-    // Add to temp (reduction)
-    auto &add_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
-    builder.add_computational_memlet(code_block, tmp_access_in, add_tasklet, "_in1", {}, temp_type);
-    builder.add_computational_memlet(code_block, tmp2_access, add_tasklet, "_in2", {}, temp_type);
-    builder.add_computational_memlet(code_block, add_tasklet, "_out", tmp_access_out, {}, temp_type);
 
-    // Create writeback - assign the accumulated sum to output
-    auto &writeback_block = builder.add_block(*last_scope);
-    auto &tmp_access_wb = builder.add_access(writeback_block, temp_name);
-    auto &output_access_wb = builder.add_access(writeback_block, output_name);
-    auto &writeback_tasklet = builder.add_tasklet(writeback_block, data_flow::TaskletCode::logf, "_out", {"_in"});
-    builder.add_computational_memlet(writeback_block, tmp_access_wb, writeback_tasklet, "_in", {}, temp_type);
-    builder.add_computational_memlet(writeback_block, writeback_tasklet, "_out", output_access_wb, loop_syms, oedge_output->base_type());
+    // === Phase 2: Compute sum(exp(input - max)) along reduction axis ===
+    {
+        auto &init_block = builder.add_block(*last_scope);
+        auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
+        auto &sum_init = builder.add_access(init_block, sum_name);
+        builder.add_computational_memlet(init_block, init_tasklet, "_out", sum_init, {}, temp_type);
+    }
+    {
+        std::string red_name = builder.find_new_name("_i");
+        builder.add_container(red_name, types::Scalar(types::PrimitiveType::UInt64));
+        auto red_indvar = symbolic::symbol(red_name);
+        auto &sum_for = builder.add_for(
+            *last_scope, red_indvar,
+            symbolic::Lt(red_indvar, symbolic::add(red_end, symbolic::one())),
+            red_begin, symbolic::add(red_indvar, symbolic::one()),
+            {}, block.debug_info()
+        );
+
+        auto &code_block = builder.add_block(sum_for.root());
+        auto &input_access = builder.add_access(code_block, input_name);
+        auto &max_access = builder.add_access(code_block, max_name);
+        auto &shifted_access = builder.add_access(code_block, shifted_name);
+        auto &exp_access = builder.add_access(code_block, exp_tmp_name);
+        auto &sum_in = builder.add_access(code_block, sum_name);
+        auto &sum_out = builder.add_access(code_block, sum_name);
+
+        full_subset[resolved_axis] = red_indvar;
+        std::vector<symbolic::Expression> input_subset(full_subset.begin(), full_subset.end());
+
+        // shifted = input[i] - max
+        auto &sub_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::sub, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(code_block, input_access, sub_tasklet, "_in1", input_subset, iedge_input->base_type());
+        builder.add_computational_memlet(code_block, max_access, sub_tasklet, "_in2", {}, temp_type);
+        builder.add_computational_memlet(code_block, sub_tasklet, "_out", shifted_access, {}, temp_type);
+
+        // exp(shifted)
+        auto &exp_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::expf, "_out", {"_in"});
+        builder.add_computational_memlet(code_block, shifted_access, exp_tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, exp_tasklet, "_out", exp_access, {}, temp_type);
+
+        // sum += exp(shifted)
+        auto &add_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(code_block, sum_in, add_tasklet, "_in1", {}, temp_type);
+        builder.add_computational_memlet(code_block, exp_access, add_tasklet, "_in2", {}, temp_type);
+        builder.add_computational_memlet(code_block, add_tasklet, "_out", sum_out, {}, temp_type);
+    }
+
+    // === Phase 3: Writeback for-loop: output[i] = (input[i] - max) - log(sum_exp) ===
+    {
+        std::string wb_name = builder.find_new_name("_i");
+        builder.add_container(wb_name, types::Scalar(types::PrimitiveType::UInt64));
+        auto wb_indvar = symbolic::symbol(wb_name);
+        auto &wb_for = builder.add_for(
+            *last_scope, wb_indvar,
+            symbolic::Lt(wb_indvar, symbolic::add(red_end, symbolic::one())),
+            red_begin, symbolic::add(wb_indvar, symbolic::one()),
+            {}, block.debug_info()
+        );
+
+        full_subset[resolved_axis] = wb_indvar;
+        std::vector<symbolic::Expression> wb_subset(full_subset.begin(), full_subset.end());
+
+        auto &wb_block = builder.add_block(wb_for.root());
+        auto &input_access_wb = builder.add_access(wb_block, input_name);
+        auto &max_access_wb = builder.add_access(wb_block, max_name);
+        auto &shifted_wb = builder.add_access(wb_block, shifted_name);
+        auto &sum_access_wb = builder.add_access(wb_block, sum_name);
+        auto &log_sum_access = builder.add_access(wb_block, log_sum_name);
+        auto &output_access_wb = builder.add_access(wb_block, output_name);
+
+        // shifted = input[i] - max
+        auto &sub_wb_tasklet = builder.add_tasklet(wb_block, data_flow::TaskletCode::sub, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(wb_block, input_access_wb, sub_wb_tasklet, "_in1", wb_subset, iedge_input->base_type());
+        builder.add_computational_memlet(wb_block, max_access_wb, sub_wb_tasklet, "_in2", {}, temp_type);
+        builder.add_computational_memlet(wb_block, sub_wb_tasklet, "_out", shifted_wb, {}, temp_type);
+
+        // log(sum_exp)
+        auto &log_tasklet = builder.add_tasklet(wb_block, data_flow::TaskletCode::logf, "_out", {"_in"});
+        builder.add_computational_memlet(wb_block, sum_access_wb, log_tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(wb_block, log_tasklet, "_out", log_sum_access, {}, temp_type);
+
+        // (input[i] - max) - log(sum_exp)
+        auto &sub2_tasklet = builder.add_tasklet(wb_block, data_flow::TaskletCode::sub, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(wb_block, shifted_wb, sub2_tasklet, "_in1", {}, temp_type);
+        builder.add_computational_memlet(wb_block, log_sum_access, sub2_tasklet, "_in2", {}, temp_type);
+        builder.add_computational_memlet(wb_block, sub2_tasklet, "_out", output_access_wb, wb_subset, oedge_output->base_type());
+    }
 
     // Cleanup old block
     builder.remove_memlet(block, *iedge_input);

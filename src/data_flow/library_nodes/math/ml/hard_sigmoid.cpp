@@ -34,9 +34,17 @@ bool HardSigmoidNode::expand_operation(
     // Add code
     auto& code_block = builder.add_block(body);
     auto& input_node = builder.add_access(code_block, input_name);
-    auto& output_node_fma = builder.add_access(code_block, output_name);
-    auto& output_node_min = builder.add_access(code_block, output_name);
-    auto& output_node_max = builder.add_access(code_block, output_name);
+    types::Scalar temp_type(output_type.primitive_type());
+
+    std::string fma_tmp_name = builder.find_new_name("_fma");
+    builder.add_container(fma_tmp_name, temp_type);
+    auto& fma_access = builder.add_access(code_block, fma_tmp_name);
+
+    std::string min_tmp_name = builder.find_new_name("_min");
+    builder.add_container(min_tmp_name, temp_type);
+    auto& min_access = builder.add_access(code_block, min_tmp_name);
+
+    auto& output_node = builder.add_access(code_block, output_name);
 
     // alpha * x + beta
     {
@@ -47,19 +55,19 @@ bool HardSigmoidNode::expand_operation(
             {this->attributes_.at("alpha"), "_in", this->attributes_.at("beta")}
         );
         builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_fma, subset, output_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", fma_access, {}, temp_type);
     }
     // min(1, x)
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::min, "_out", {"1.0f", "_in"});
-        builder.add_computational_memlet(code_block, output_node_fma, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_min, subset, output_type);
+        builder.add_computational_memlet(code_block, fma_access, tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", min_access, {}, temp_type);
     }
     // max(0, x)
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::max, "_out", {"0.0f", "_in"});
-        builder.add_computational_memlet(code_block, output_node_min, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_max, subset, output_type);
+        builder.add_computational_memlet(code_block, min_access, tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset, output_type);
     }
 
     return true;

@@ -28,24 +28,29 @@ bool LeakyReLUNode::expand_operation(
     const types::IType& output_type,
     const data_flow::Subset& subset
 ) {
-    // Add code
+    // LeakyReLU(x) = max(x, alpha * x)
     auto& code_block = builder.add_block(body);
     auto& input_node = builder.add_access(code_block, input_name);
-    auto& output_node_max = builder.add_access(code_block, output_name);
-    auto& output_node_mul = builder.add_access(code_block, output_name);
+    auto& output_node = builder.add_access(code_block, output_name);
 
-    // max(x, 0)
-    {
-        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::fma, "_out", {"0.0f", "_in"});
-        builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_max, subset, output_type);
-    }
+    std::string tmp_name = builder.find_new_name("_tmp");
+    types::Scalar tmp_type(output_type.primitive_type());
+    builder.add_container(tmp_name, tmp_type);
+    auto& tmp_access = builder.add_access(code_block, tmp_name);
+
     // alpha * x
     {
         auto& tasklet =
             builder.add_tasklet(code_block, data_flow::TaskletCode::mul, "_out", {this->attributes_.at("alpha"), "_in"});
-        builder.add_computational_memlet(code_block, output_node_max, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_mul, subset, output_type);
+        builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", tmp_access, {}, tmp_type);
+    }
+    // max(x, alpha * x)
+    {
+        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::max, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(code_block, input_node, tasklet, "_in1", subset, input_type);
+        builder.add_computational_memlet(code_block, tmp_access, tasklet, "_in2", {}, tmp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset, output_type);
     }
 
     return true;

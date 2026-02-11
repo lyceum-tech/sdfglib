@@ -27,35 +27,45 @@ bool SigmoidNode::expand_operation(
     // Add code
     auto& code_block = builder.add_block(body);
     auto& input_node = builder.add_access(code_block, input_name);
-    auto& output_node_neg = builder.add_access(code_block, output_name);
-    auto& output_node_exp = builder.add_access(code_block, output_name);
-    auto& output_node_add = builder.add_access(code_block, output_name);
-    auto& output_node_div = builder.add_access(code_block, output_name);
+    types::Scalar temp_type(output_type.primitive_type());
+
+    std::string neg_name = builder.find_new_name("_neg");
+    builder.add_container(neg_name, temp_type);
+    auto& neg_access = builder.add_access(code_block, neg_name);
+
+    std::string exp_name = builder.find_new_name("_exp");
+    builder.add_container(exp_name, temp_type);
+    auto& exp_access = builder.add_access(code_block, exp_name);
+
+    std::string add_tmp_name = builder.find_new_name("_add");
+    builder.add_container(add_tmp_name, temp_type);
+    auto& add_access = builder.add_access(code_block, add_tmp_name);
+
+    auto& output_node = builder.add_access(code_block, output_name);
 
     // -x
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::mul, "_out", {"-1.0f", "_in"});
         builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_neg, subset, output_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", neg_access, {}, temp_type);
     }
-    // exp(x)
+    // exp(-x)
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::expf, "_out", {"_in"});
-        builder.add_computational_memlet(code_block, output_node_neg, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_exp, subset, output_type);
+        builder.add_computational_memlet(code_block, neg_access, tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", exp_access, {}, temp_type);
     }
-
-    // 1 + x
+    // 1 + exp(-x)
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"1.0f", "_in"});
-        builder.add_computational_memlet(code_block, output_node_exp, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_add, subset, output_type);
+        builder.add_computational_memlet(code_block, exp_access, tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", add_access, {}, temp_type);
     }
-    // 1.0f / x
+    // 1 / (1 + exp(-x))
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::div, "_out", {"1.0f", "_in"});
-        builder.add_computational_memlet(code_block, output_node_add, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_div, subset, output_type);
+        builder.add_computational_memlet(code_block, add_access, tasklet, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset, output_type);
     }
 
     return true;
