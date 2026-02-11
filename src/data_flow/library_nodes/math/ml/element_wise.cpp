@@ -124,7 +124,7 @@ void ElementWiseBinaryNode::validate(const Function& function) const {
 bool ElementWiseBinaryNode::expand(builder::StructuredSDFGBuilder& builder, analysis::AnalysisManager& analysis_manager) {
     auto& dataflow = this->get_parent();
     auto& block = static_cast<structured_control_flow::Block&>(*dataflow.get_parent());
-    if (dataflow.in_degree(*this) != 1 || dataflow.out_degree(*this) != 1) {
+    if (dataflow.in_degree(*this) != 2 || dataflow.out_degree(*this) != 1) {
         return false;
     }
     auto& scope_analysis = analysis_manager.get<analysis::ScopeAnalysis>();
@@ -184,6 +184,20 @@ bool ElementWiseBinaryNode::expand(builder::StructuredSDFGBuilder& builder, anal
         new_subset.push_back(indvar);
     }
 
+    // Compute broadcast-aware subsets (right-aligned)
+    size_t rank_a = iedge_a->begin_subset().size();
+    size_t rank_b = iedge_b->begin_subset().size();
+    data_flow::Subset subset_a(new_subset.end() - rank_a, new_subset.end());
+    data_flow::Subset subset_b(new_subset.end() - rank_b, new_subset.end());
+
+    // Scalar containers must have empty subset
+    if (iedge_a->base_type().type_id() == types::TypeID::Scalar) {
+        subset_a = {};
+    }
+    if (iedge_b->base_type().type_id() == types::TypeID::Scalar) {
+        subset_b = {};
+    }
+
     bool success = this->expand_operation(
         builder,
         analysis_manager,
@@ -194,6 +208,8 @@ bool ElementWiseBinaryNode::expand(builder::StructuredSDFGBuilder& builder, anal
         iedge_a->base_type(),
         iedge_b->base_type(),
         oedge.base_type(),
+        subset_a,
+        subset_b,
         new_subset
     );
     if (!success) {

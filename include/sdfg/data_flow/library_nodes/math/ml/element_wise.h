@@ -111,7 +111,9 @@ public:
         const types::IType& input_type_a,
         const types::IType& input_type_b,
         const types::IType& output_type,
-        const data_flow::Subset& subset
+        const data_flow::Subset& subset_a,
+        const data_flow::Subset& subset_b,
+        const data_flow::Subset& subset_out
     ) = 0;
 };
 
