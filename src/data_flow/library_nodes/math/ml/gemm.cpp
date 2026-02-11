@@ -69,68 +69,104 @@ bool GemmNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Analysi
     auto &new_sequence = builder.add_sequence_before(parent, block, block.debug_info()).first;
     structured_control_flow::Sequence *last_scope = &new_sequence;
 
-    // Create maps over output subset dims (parallel dims)
-    data_flow::Subset domain_begin = {
-        symbolic::integer(0),
-        symbolic::integer(0),
-        symbolic::integer(0),
-    };
-    data_flow::Subset domain_end = {
-        oedge_Y->end_subset()[0],
-        oedge_Y->end_subset()[1],
-        trans_a_ ? iedge_A->end_subset()[1] : iedge_A->end_subset()[0],
-    };
+    // Domain: M from Y[0], N from Y[1]
+    // K from A: trans_a_ ? A[0] : A[1]
+    auto K_end = trans_a_ ? iedge_A->end_subset()[0] : iedge_A->end_subset()[1];
 
+    // Create 2 maps for M, N (parallel)
     std::vector<symbolic::Expression> out_syms;
-    structured_control_flow::Map *last_map = nullptr;
-    for (size_t d = 0; d < domain_begin.size(); ++d) {
+    for (size_t d = 0; d < 2; ++d) {
         std::string indvar_str = builder.find_new_name("_i");
         builder.add_container(indvar_str, types::Scalar(types::PrimitiveType::UInt64));
         auto indvar = symbolic::symbol(indvar_str);
-        auto init = domain_begin[d];
-        auto update = symbolic::add(indvar, symbolic::one());
-        auto cond = symbolic::Lt(indvar, symbolic::add(domain_end[d], symbolic::one()));
-        last_map = &builder.add_map(
-            *last_scope,
-            indvar,
-            cond,
-            init,
-            update,
-            structured_control_flow::ScheduleType_Sequential,
-            {},
-            block.debug_info()
+        auto &map = builder.add_map(
+            *last_scope, indvar,
+            symbolic::Lt(indvar, symbolic::add(oedge_Y->end_subset()[d], symbolic::one())),
+            symbolic::integer(0), symbolic::add(indvar, symbolic::one()),
+            structured_control_flow::ScheduleType_Sequential, {}, block.debug_info()
         );
-        last_scope = &last_map->root();
+        last_scope = &map.root();
         out_syms.push_back(indvar);
     }
 
-    // Create innermost block
-    auto &code_block = builder.add_block(*last_scope);
-    auto &tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::fma, "_out", {"_in1", "_in2", "_in3"}, block.debug_info());
+    // Accumulator temp
+    std::string acc_name = builder.find_new_name("_acc");
+    types::Scalar acc_type(types::PrimitiveType::Float);
+    builder.add_container(acc_name, acc_type);
 
-    auto &A_in = builder.add_access(code_block, A_name, block.debug_info());
-    auto &B_in = builder.add_access(code_block, B_name, block.debug_info());
-    auto &C_in = builder.add_access(code_block, has_C_in ? C_in_name : C_out_name, block.debug_info());
-    auto &C_out = builder.add_access(code_block, C_out_name, block.debug_info());
-
-    data_flow::Subset subset_A;
-    if (trans_a_) {
-        subset_A = {out_syms[1], out_syms[0]};
-    } else {
-        subset_A = {out_syms[0], out_syms[1]};
+    // Init acc = 0
+    {
+        auto &init_block = builder.add_block(*last_scope);
+        auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
+        auto &acc_init = builder.add_access(init_block, acc_name);
+        builder.add_computational_memlet(init_block, init_tasklet, "_out", acc_init, {}, acc_type);
     }
-    data_flow::Subset subset_B;
-    if (trans_b_) {
-        subset_B = {out_syms[1], out_syms[0]};
-    } else {
-        subset_B = {out_syms[0], out_syms[1]};
-    }
-    data_flow::Subset subset_C = {out_syms[0], out_syms[1]};
 
-    builder.add_computational_memlet(code_block, A_in, tasklet, "_in1", subset_A, iedge_A->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, B_in, tasklet, "_in2", subset_B, iedge_B->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, C_in, tasklet, "_in3", subset_C, oedge_Y->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, tasklet, "_out", C_out, subset_C, oedge_Y->base_type(), block.debug_info());
+    // K reduction for-loop
+    std::string K_name = builder.find_new_name("_i");
+    builder.add_container(K_name, types::Scalar(types::PrimitiveType::UInt64));
+    auto K_indvar = symbolic::symbol(K_name);
+    auto &K_for = builder.add_for(
+        *last_scope, K_indvar,
+        symbolic::Lt(K_indvar, symbolic::add(K_end, symbolic::one())),
+        symbolic::integer(0), symbolic::add(K_indvar, symbolic::one()),
+        {}, block.debug_info()
+    );
+
+    // Inner FMA: acc = A[m,k] * B[k,n] + acc
+    {
+        auto &code_block = builder.add_block(K_for.root());
+        auto &A_in = builder.add_access(code_block, A_name);
+        auto &B_in = builder.add_access(code_block, B_name);
+        auto &acc_in = builder.add_access(code_block, acc_name);
+        auto &acc_out = builder.add_access(code_block, acc_name);
+
+        data_flow::Subset subset_A = trans_a_
+            ? data_flow::Subset{K_indvar, out_syms[0]}     // A[k,m]
+            : data_flow::Subset{out_syms[0], K_indvar};    // A[m,k]
+        data_flow::Subset subset_B = trans_b_
+            ? data_flow::Subset{out_syms[1], K_indvar}     // B[n,k]
+            : data_flow::Subset{K_indvar, out_syms[1]};    // B[k,n]
+
+        auto &fma = builder.add_tasklet(code_block, data_flow::TaskletCode::fma,
+            "_out", {"_in1", "_in2", "_in3"});
+        builder.add_computational_memlet(code_block, A_in, fma, "_in1", subset_A, iedge_A->base_type());
+        builder.add_computational_memlet(code_block, B_in, fma, "_in2", subset_B, iedge_B->base_type());
+        builder.add_computational_memlet(code_block, acc_in, fma, "_in3", {}, acc_type);
+        builder.add_computational_memlet(code_block, fma, "_out", acc_out, {}, acc_type);
+    }
+
+    // Post-reduction: Y[m,n] = alpha * acc + beta * C[m,n]
+    {
+        auto &post_block = builder.add_block(*last_scope);
+        data_flow::Subset subset_Y = {out_syms[0], out_syms[1]};
+
+        // tmp = alpha * acc
+        auto &acc_read = builder.add_access(post_block, acc_name);
+        auto &mul_tasklet = builder.add_tasklet(post_block, data_flow::TaskletCode::mul,
+            "_out", {alpha_, "_in"});
+        builder.add_computational_memlet(post_block, acc_read, mul_tasklet, "_in", {}, acc_type);
+
+        if (has_C_in) {
+            // Y = beta * C + scaled_acc  (FMA: beta * C + scaled_acc)
+            std::string scaled_name = builder.find_new_name("_scaled");
+            builder.add_container(scaled_name, acc_type);
+            auto &scaled_out = builder.add_access(post_block, scaled_name);
+            builder.add_computational_memlet(post_block, mul_tasklet, "_out", scaled_out, {}, acc_type);
+
+            auto &C_access = builder.add_access(post_block, C_in_name);
+            auto &Y_out = builder.add_access(post_block, C_out_name);
+            auto &fma_post = builder.add_tasklet(post_block, data_flow::TaskletCode::fma,
+                "_out", {beta_, "_in1", "_in2"});
+            builder.add_computational_memlet(post_block, C_access, fma_post, "_in1", subset_Y, oedge_Y->base_type());
+            builder.add_computational_memlet(post_block, scaled_out, fma_post, "_in2", {}, acc_type);
+            builder.add_computational_memlet(post_block, fma_post, "_out", Y_out, subset_Y, oedge_Y->base_type());
+        } else {
+            // Y = alpha * acc
+            auto &Y_out = builder.add_access(post_block, C_out_name);
+            builder.add_computational_memlet(post_block, mul_tasklet, "_out", Y_out, subset_Y, oedge_Y->base_type());
+        }
+    }
 
     // Cleanup old block
     builder.remove_memlet(block, *iedge_A);

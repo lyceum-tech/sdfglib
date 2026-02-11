@@ -95,9 +95,15 @@ bool BatchNormalizationNode::expand(builder::StructuredSDFGBuilder &builder, ana
         loop_syms.push_back(indvar);
     }
     
+    // Compute param_subset: 1D parameters (scale, bias, mean, var) are indexed by the norm axis only
+    types::Scalar temp_type(types::PrimitiveType::Float);
+    size_t norm_axis = axis_ >= 0 ? static_cast<size_t>(axis_) : loop_syms.size() + axis_;
+    if (norm_axis >= loop_syms.size()) return false;
+    std::vector<symbolic::Expression> param_subset = {loop_syms[norm_axis]};
+
     // Create normalization block
     auto &norm_block = builder.add_block(*last_scope);
-    
+
     // Create access nodes for normalization
     auto &input_access_norm = builder.add_access(norm_block, input_name);
     auto &scale_access_norm = builder.add_access(norm_block, scale_name);
@@ -105,41 +111,51 @@ bool BatchNormalizationNode::expand(builder::StructuredSDFGBuilder &builder, ana
     auto &mean_access_norm = builder.add_access(norm_block, mean_name);
     auto &var_access_norm = builder.add_access(norm_block, var_name);
     auto &output_access_norm = builder.add_access(norm_block, output_name);
-    
+
     // Add epsilon to variance and compute standard deviation
     auto &add_epsilon_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::add, "_out", {"_in1", epsilon_});
-    auto &var_eps_access = builder.add_access(norm_block, builder.find_new_name("_var_eps"));
-    builder.add_computational_memlet(norm_block, var_access_norm, add_epsilon_tasklet, "_in1", loop_syms, iedge_var->base_type());
-    builder.add_computational_memlet(norm_block, add_epsilon_tasklet, "_out", var_eps_access, {}, iedge_var->base_type());
-    
+    std::string var_eps_name = builder.find_new_name("_var_eps");
+    builder.add_container(var_eps_name, temp_type);
+    auto &var_eps_access = builder.add_access(norm_block, var_eps_name);
+    builder.add_computational_memlet(norm_block, var_access_norm, add_epsilon_tasklet, "_in1", param_subset, iedge_var->base_type());
+    builder.add_computational_memlet(norm_block, add_epsilon_tasklet, "_out", var_eps_access, {}, temp_type);
+
     auto &sqrt_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::sqrt, "_out", {"_in"});
-    auto &std_dev_access = builder.add_access(norm_block, builder.find_new_name("_std_dev"));
-    builder.add_computational_memlet(norm_block, var_eps_access, sqrt_tasklet, "_in", {}, iedge_var->base_type());
-    builder.add_computational_memlet(norm_block, sqrt_tasklet, "_out", std_dev_access, {}, iedge_var->base_type());
-    
+    std::string std_dev_name = builder.find_new_name("_std_dev");
+    builder.add_container(std_dev_name, temp_type);
+    auto &std_dev_access = builder.add_access(norm_block, std_dev_name);
+    builder.add_computational_memlet(norm_block, var_eps_access, sqrt_tasklet, "_in", {}, temp_type);
+    builder.add_computational_memlet(norm_block, sqrt_tasklet, "_out", std_dev_access, {}, temp_type);
+
     // Normalize: (x - mean) / std_dev
     auto &sub_norm_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::sub, "_out", {"_in1", "_in2"});
-    auto &centered_access = builder.add_access(norm_block, builder.find_new_name("_centered"));
+    std::string centered_name = builder.find_new_name("_centered");
+    builder.add_container(centered_name, temp_type);
+    auto &centered_access = builder.add_access(norm_block, centered_name);
     builder.add_computational_memlet(norm_block, input_access_norm, sub_norm_tasklet, "_in1", loop_syms, iedge_input->base_type());
-    builder.add_computational_memlet(norm_block, mean_access_norm, sub_norm_tasklet, "_in2", loop_syms, iedge_mean->base_type());
-    builder.add_computational_memlet(norm_block, sub_norm_tasklet, "_out", centered_access, {}, iedge_input->base_type());
-    
+    builder.add_computational_memlet(norm_block, mean_access_norm, sub_norm_tasklet, "_in2", param_subset, iedge_mean->base_type());
+    builder.add_computational_memlet(norm_block, sub_norm_tasklet, "_out", centered_access, {}, temp_type);
+
     auto &div_norm_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::div, "_out", {"_in1", "_in2"});
-    auto &normalized_access = builder.add_access(norm_block, builder.find_new_name("_normalized"));
-    builder.add_computational_memlet(norm_block, centered_access, div_norm_tasklet, "_in1", {}, iedge_input->base_type());
-    builder.add_computational_memlet(norm_block, std_dev_access, div_norm_tasklet, "_in2", loop_syms, iedge_var->base_type());
-    builder.add_computational_memlet(norm_block, div_norm_tasklet, "_out", normalized_access, {}, iedge_input->base_type());
-    
+    std::string normalized_name = builder.find_new_name("_normalized");
+    builder.add_container(normalized_name, temp_type);
+    auto &normalized_access = builder.add_access(norm_block, normalized_name);
+    builder.add_computational_memlet(norm_block, centered_access, div_norm_tasklet, "_in1", {}, temp_type);
+    builder.add_computational_memlet(norm_block, std_dev_access, div_norm_tasklet, "_in2", {}, temp_type);
+    builder.add_computational_memlet(norm_block, div_norm_tasklet, "_out", normalized_access, {}, temp_type);
+
     // Apply scale and bias: scale * normalized + bias
     auto &mul_scale_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::mul, "_out", {"_in1", "_in2"});
-    auto &scaled_access = builder.add_access(norm_block, builder.find_new_name("_scaled"));
-    builder.add_computational_memlet(norm_block, normalized_access, mul_scale_tasklet, "_in1", {}, iedge_input->base_type());
-    builder.add_computational_memlet(norm_block, scale_access_norm, mul_scale_tasklet, "_in2", loop_syms, iedge_scale->base_type());
-    builder.add_computational_memlet(norm_block, mul_scale_tasklet, "_out", scaled_access, {}, iedge_input->base_type());
-    
+    std::string scaled_name = builder.find_new_name("_scaled");
+    builder.add_container(scaled_name, temp_type);
+    auto &scaled_access = builder.add_access(norm_block, scaled_name);
+    builder.add_computational_memlet(norm_block, normalized_access, mul_scale_tasklet, "_in1", {}, temp_type);
+    builder.add_computational_memlet(norm_block, scale_access_norm, mul_scale_tasklet, "_in2", param_subset, iedge_scale->base_type());
+    builder.add_computational_memlet(norm_block, mul_scale_tasklet, "_out", scaled_access, {}, temp_type);
+
     auto &add_bias_tasklet = builder.add_tasklet(norm_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
-    builder.add_computational_memlet(norm_block, scaled_access, add_bias_tasklet, "_in1", {}, iedge_input->base_type());
-    builder.add_computational_memlet(norm_block, bias_access_norm, add_bias_tasklet, "_in2", loop_syms, iedge_bias->base_type());
+    builder.add_computational_memlet(norm_block, scaled_access, add_bias_tasklet, "_in1", {}, temp_type);
+    builder.add_computational_memlet(norm_block, bias_access_norm, add_bias_tasklet, "_in2", param_subset, iedge_bias->base_type());
     builder.add_computational_memlet(norm_block, add_bias_tasklet, "_out", output_access_norm, loop_syms, oedge_output->base_type());
 
     // Cleanup old block

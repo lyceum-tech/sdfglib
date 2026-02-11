@@ -28,31 +28,58 @@ bool EluNode::expand_operation(
     const types::IType& output_type,
     const data_flow::Subset& subset
 ) {
-    // Add code
+    // ELU(x) = max(x, 0) + min(alpha * (exp(x) - 1), 0)
     auto& code_block = builder.add_block(body);
     auto& input_node = builder.add_access(code_block, input_name);
-    auto& output_node_exp = builder.add_access(code_block, output_name);
-    auto& output_node_sub = builder.add_access(code_block, output_name);
-    auto& output_node_mul = builder.add_access(code_block, output_name);
+    auto& output_node = builder.add_access(code_block, output_name);
 
-    // 1. exp(x)
+    types::Scalar tmp_type(output_type.primitive_type());
+
+    // Positive branch: max(x, 0)
+    std::string pos_name = builder.find_new_name("_pos");
+    builder.add_container(pos_name, tmp_type);
+    auto& pos_access = builder.add_access(code_block, pos_name);
     {
-        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::exp, "_out", {"_in"});
+        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::max, "_out", {"_in", "0.0f"});
         builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_exp, subset, output_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", pos_access, {}, tmp_type);
     }
-    // 2. x - 1.0f
+
+    // Negative branch: min(alpha * (exp(x) - 1), 0)
+    std::string neg_name = builder.find_new_name("_neg");
+    builder.add_container(neg_name, tmp_type);
+    auto& neg_access_exp = builder.add_access(code_block, neg_name);
+    auto& neg_access_sub = builder.add_access(code_block, neg_name);
+    auto& neg_access_mul = builder.add_access(code_block, neg_name);
+    auto& neg_access_min = builder.add_access(code_block, neg_name);
+    {
+        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::expf, "_out", {"_in"});
+        builder.add_computational_memlet(code_block, input_node, tasklet, "_in", subset, input_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", neg_access_exp, {}, tmp_type);
+    }
     {
         auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::sub, "_out", {"_in", "1.0f"});
-        builder.add_computational_memlet(code_block, output_node_exp, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_sub, subset, output_type);
+        builder.add_computational_memlet(code_block, neg_access_exp, tasklet, "_in", {}, tmp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", neg_access_sub, {}, tmp_type);
     }
-    // 3. alpha * x
     {
         auto& tasklet =
             builder.add_tasklet(code_block, data_flow::TaskletCode::mul, "_out", {this->attributes_.at("alpha"), "_in"});
-        builder.add_computational_memlet(code_block, output_node_sub, tasklet, "_in", subset, output_type);
-        builder.add_computational_memlet(code_block, tasklet, "_out", output_node_mul, subset, output_type);
+        builder.add_computational_memlet(code_block, neg_access_sub, tasklet, "_in", {}, tmp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", neg_access_mul, {}, tmp_type);
+    }
+    {
+        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::min, "_out", {"_in", "0.0f"});
+        builder.add_computational_memlet(code_block, neg_access_mul, tasklet, "_in", {}, tmp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", neg_access_min, {}, tmp_type);
+    }
+
+    // Combine: max(x, 0) + min(alpha * (exp(x) - 1), 0)
+    {
+        auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(code_block, pos_access, tasklet, "_in1", {}, tmp_type);
+        builder.add_computational_memlet(code_block, neg_access_min, tasklet, "_in2", {}, tmp_type);
+        builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset, output_type);
     }
 
     return true;

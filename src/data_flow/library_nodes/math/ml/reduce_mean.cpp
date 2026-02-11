@@ -78,17 +78,28 @@ bool ReduceMeanNode::expand(builder::StructuredSDFGBuilder &builder, analysis::A
         loop_syms.push_back(indvar);
     }
     
-    // Initialize temp variable to zero
-    std::string temp_name = builder.find_new_name("_tmp");
+    // Initialize sum and count to zero
     types::Scalar temp_type(types::PrimitiveType::Float);
-    builder.add_container(temp_name, temp_type);
-    
-    auto &init_block = builder.add_block(*last_scope);
-    auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
-    auto &tmp_access_init = builder.add_access(init_block, temp_name);
-    builder.add_computational_memlet(init_block, init_tasklet, "_out", tmp_access_init, {}, temp_type);
 
-    // add reduction for loop
+    std::string sum_name = builder.find_new_name("_sum");
+    builder.add_container(sum_name, temp_type);
+    {
+        auto &init_block = builder.add_block(*last_scope);
+        auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
+        auto &sum_init = builder.add_access(init_block, sum_name);
+        builder.add_computational_memlet(init_block, init_tasklet, "_out", sum_init, {}, temp_type);
+    }
+
+    std::string count_name = builder.find_new_name("_count");
+    builder.add_container(count_name, temp_type);
+    {
+        auto &init_block = builder.add_block(*last_scope);
+        auto &init_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"});
+        auto &count_init = builder.add_access(init_block, count_name);
+        builder.add_computational_memlet(init_block, init_tasklet, "_out", count_init, {}, temp_type);
+    }
+
+    // Reduction for-loop
     symbolic::Expression red_begin;
     symbolic::Expression red_end;
     if (axis_ >= 0) {
@@ -101,58 +112,60 @@ bool ReduceMeanNode::expand(builder::StructuredSDFGBuilder &builder, analysis::A
     std::string red_name = builder.find_new_name("_i");
     builder.add_container(red_name, types::Scalar(types::PrimitiveType::UInt64));
     auto red_indvar = symbolic::symbol(red_name);
-    auto red_init = red_begin;
-    auto red_update = symbolic::add(red_indvar, symbolic::one());
-    auto red_cond = symbolic::Lt(red_indvar, symbolic::add(red_end, symbolic::one()));
-    auto red_map = &builder.add_for(
-        *last_scope,
-        red_indvar,
-        red_cond,
-        red_init,
-        red_update,
-        {},
-        block.debug_info()
+    auto &red_for = builder.add_for(
+        *last_scope, red_indvar,
+        symbolic::Lt(red_indvar, symbolic::add(red_end, symbolic::one())),
+        red_begin, symbolic::add(red_indvar, symbolic::one()),
+        {}, block.debug_info()
     );
 
-    // Create innermost block
-    auto &code_block = builder.add_block(red_map->root());
-    
-    // Create access nodes for input and output
-    auto &input_access = builder.add_access(code_block, input_name);
-    auto &tmp2_access = builder.add_access(code_block, temp_name);
-    auto &tmp_access_out = builder.add_access(code_block, temp_name);
-    auto &tmp_access_in = builder.add_access(code_block, temp_name);
-    
-    // Create index expressions for input and output
-    std::vector<symbolic::Expression> input_subset = loop_syms;
-    
-    // Replace the reduction axis index with the reduction variable for input
-    if (axis_ >= 0 && axis_ < static_cast<int>(input_subset.size())) {
-        input_subset.insert(input_subset.begin() + axis_, red_indvar);
-    } else if (axis_ < 0) {
-        input_subset.push_back(red_indvar);
-    }
-    
-    // Compute division
-    auto num_elements = symbolic::add(red_end, symbolic::one());
-    auto num_elements_int = SymEngine::rcp_static_cast<const SymEngine::Integer>(num_elements)->as_int();
-    auto &div_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::div, "_out", {"_in1", std::to_string(num_elements_int) + ".0f"});
-    builder.add_computational_memlet(code_block, input_access, div_tasklet, "_in", input_subset, iedge_input->base_type());
-    builder.add_computational_memlet(code_block, div_tasklet, "_out", tmp2_access, {}, temp_type);
-    
-    // Add to temp (reduction)
-    auto &add_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
-    builder.add_computational_memlet(code_block, tmp_access_in, add_tasklet, "_in1", {}, temp_type);
-    builder.add_computational_memlet(code_block, tmp2_access, add_tasklet, "_in2", {}, temp_type);
-    builder.add_computational_memlet(code_block, add_tasklet, "_out", tmp_access_out, {}, temp_type);
+    // Reduction body: sum += input[...], count += 1
+    {
+        auto &code_block = builder.add_block(red_for.root());
+        auto &input_access = builder.add_access(code_block, input_name);
+        auto &sum_in = builder.add_access(code_block, sum_name);
+        auto &sum_out = builder.add_access(code_block, sum_name);
 
-    // Create writeback - assign the accumulated sum to output
-    auto &writeback_block = builder.add_block(*last_scope);
-    auto &tmp_access_wb = builder.add_access(writeback_block, temp_name);
-    auto &output_access_wb = builder.add_access(writeback_block, output_name);
-    auto &writeback_tasklet = builder.add_tasklet(writeback_block, data_flow::TaskletCode::assign, "_out", {"_in"});
-    builder.add_computational_memlet(writeback_block, tmp_access_wb, writeback_tasklet, "_in", {}, temp_type);
-    builder.add_computational_memlet(writeback_block, writeback_tasklet, "_out", output_access_wb, loop_syms, oedge_output->base_type());
+        size_t input_rank = iedge_input->begin_subset().size();
+        size_t resolved_axis = axis_ >= 0
+            ? static_cast<size_t>(axis_)
+            : input_rank + axis_;
+
+        std::vector<symbolic::Expression> input_subset;
+        size_t out_idx = 0;
+        for (size_t d = 0; d < input_rank; ++d) {
+            if (d == resolved_axis) {
+                input_subset.push_back(red_indvar);
+            } else {
+                input_subset.push_back(loop_syms[out_idx++]);
+            }
+        }
+
+        // sum += input[i]
+        auto &add_tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(code_block, sum_in, add_tasklet, "_in1", {}, temp_type);
+        builder.add_computational_memlet(code_block, input_access, add_tasklet, "_in2", input_subset, iedge_input->base_type());
+        builder.add_computational_memlet(code_block, add_tasklet, "_out", sum_out, {}, temp_type);
+
+        // count += 1
+        auto &count_in = builder.add_access(code_block, count_name);
+        auto &count_out = builder.add_access(code_block, count_name);
+        auto &count_add = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in", "1.0f"});
+        builder.add_computational_memlet(code_block, count_in, count_add, "_in", {}, temp_type);
+        builder.add_computational_memlet(code_block, count_add, "_out", count_out, {}, temp_type);
+    }
+
+    // Writeback: output = sum / count
+    {
+        auto &wb_block = builder.add_block(*last_scope);
+        auto &sum_wb = builder.add_access(wb_block, sum_name);
+        auto &count_wb = builder.add_access(wb_block, count_name);
+        auto &output_wb = builder.add_access(wb_block, output_name);
+        auto &div_tasklet = builder.add_tasklet(wb_block, data_flow::TaskletCode::div, "_out", {"_in1", "_in2"});
+        builder.add_computational_memlet(wb_block, sum_wb, div_tasklet, "_in1", {}, temp_type);
+        builder.add_computational_memlet(wb_block, count_wb, div_tasklet, "_in2", {}, temp_type);
+        builder.add_computational_memlet(wb_block, div_tasklet, "_out", output_wb, loop_syms, oedge_output->base_type());
+    }
 
     // Cleanup old block
     builder.remove_memlet(block, *iedge_input);

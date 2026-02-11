@@ -46,6 +46,15 @@ bool MatMulNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Analy
     }
     if (!iedge_A || !iedge_B || !oedge_C) return false;
 
+    // Determine tensor ranks to handle batched matmul with ONNX-style broadcasting
+    // Guard BEFORE any graph mutation: all tensors must be at least 2D
+    size_t rank_C = oedge_C->end_subset().size();
+    size_t rank_A = iedge_A->end_subset().size();
+    size_t rank_B = iedge_B->end_subset().size();
+    if (rank_A < 2 || rank_B < 2 || rank_C < 2) return false;
+    // Output rank must equal max of input ranks (ONNX broadcasting rule)
+    if (rank_C != std::max(rank_A, rank_B)) return false;
+
     std::string A_name = static_cast<const data_flow::AccessNode &>(iedge_A->src()).data();
     std::string B_name = static_cast<const data_flow::AccessNode &>(iedge_B->src()).data();
     std::string C_name = static_cast<const data_flow::AccessNode &>(oedge_C->dst()).data();
@@ -54,18 +63,31 @@ bool MatMulNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Analy
     auto &new_sequence = builder.add_sequence_before(parent, block, block.debug_info()).first;
     structured_control_flow::Sequence *last_scope = &new_sequence;
 
-    // Create maps over output subset dims (parallel dims)
-    data_flow::Subset domain_begin = {
-        symbolic::integer(0),
-        symbolic::integer(0),
-        symbolic::integer(0),
-    };
-    data_flow::Subset domain_end = {
-        oedge_C->end_subset()[0],
-        oedge_C->end_subset()[1],
-        iedge_A->end_subset()[1],
-    };
+    // Per-tensor batch dimensions (ONNX right-aligned broadcasting)
+    size_t batch_dims_C = rank_C - 2;  // output batch dims drive the loop domain
+    size_t batch_dims_A = rank_A - 2;  // A may have fewer batch dims
+    size_t batch_dims_B = rank_B - 2;  // B may have fewer batch dims (0 for 2D weight)
 
+    // Build domain: [batch_0, ..., batch_n, M, N, K] from output C
+    data_flow::Subset domain_begin;
+    data_flow::Subset domain_end;
+
+    // Batch dimensions (from output C)
+    for (size_t d = 0; d < batch_dims_C; ++d) {
+        domain_begin.push_back(symbolic::integer(0));
+        domain_end.push_back(oedge_C->end_subset()[d]);
+    }
+    // M dimension
+    domain_begin.push_back(symbolic::integer(0));
+    domain_end.push_back(oedge_C->end_subset()[batch_dims_C]);
+    // N dimension
+    domain_begin.push_back(symbolic::integer(0));
+    domain_end.push_back(oedge_C->end_subset()[batch_dims_C + 1]);
+    // K reduction dimension (last dim of A)
+    domain_begin.push_back(symbolic::integer(0));
+    domain_end.push_back(iedge_A->end_subset()[rank_A - 1]);
+
+    // Create maps: one per domain dimension
     std::vector<symbolic::Expression> out_syms;
     structured_control_flow::Map *last_map = nullptr;
     for (size_t d = 0; d < domain_begin.size(); ++d) {
@@ -89,6 +111,50 @@ bool MatMulNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Analy
         out_syms.push_back(indvar);
     }
 
+    // Named indices into out_syms: [batch..., M, N, K]
+    size_t M_idx = batch_dims_C;
+    size_t N_idx = batch_dims_C + 1;
+    size_t K_idx = batch_dims_C + 2;
+
+    // Build subsets with per-tensor batch dims (right-aligned broadcasting)
+    // A: [A_batch..., M, K] — use last batch_dims_A batch vars
+    data_flow::Subset subset_A;
+    size_t a_offset = batch_dims_C - batch_dims_A;
+    for (size_t d = a_offset; d < batch_dims_C; ++d) {
+        size_t a_dim = d - a_offset;
+        // Size-1 batch dim: broadcast with constant 0 instead of loop var
+        if (SymEngine::eq(*iedge_A->end_subset()[a_dim], *symbolic::integer(0)) &&
+            !SymEngine::eq(*oedge_C->end_subset()[d], *symbolic::integer(0))) {
+            subset_A.push_back(symbolic::integer(0));
+        } else {
+            subset_A.push_back(out_syms[d]);
+        }
+    }
+    subset_A.push_back(out_syms[M_idx]);
+    subset_A.push_back(out_syms[K_idx]);
+
+    // B: [B_batch..., K, N] — use last batch_dims_B batch vars
+    data_flow::Subset subset_B;
+    size_t b_offset = batch_dims_C - batch_dims_B;
+    for (size_t d = b_offset; d < batch_dims_C; ++d) {
+        size_t b_dim = d - b_offset;
+        // Size-1 batch dim: broadcast with constant 0 instead of loop var
+        if (SymEngine::eq(*iedge_B->end_subset()[b_dim], *symbolic::integer(0)) &&
+            !SymEngine::eq(*oedge_C->end_subset()[d], *symbolic::integer(0))) {
+            subset_B.push_back(symbolic::integer(0));
+        } else {
+            subset_B.push_back(out_syms[d]);
+        }
+    }
+    subset_B.push_back(out_syms[K_idx]);
+    subset_B.push_back(out_syms[N_idx]);
+
+    // C: [C_batch..., M, N] — use all batch vars
+    data_flow::Subset subset_C;
+    for (size_t d = 0; d < batch_dims_C; ++d) subset_C.push_back(out_syms[d]);
+    subset_C.push_back(out_syms[M_idx]);
+    subset_C.push_back(out_syms[N_idx]);
+
     // Create innermost block
     auto &code_block = builder.add_block(*last_scope);
     auto &tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::fma, "_out", {"_in1", "_in2", "_in3"}, block.debug_info());
@@ -98,10 +164,10 @@ bool MatMulNode::expand(builder::StructuredSDFGBuilder &builder, analysis::Analy
     auto &C_in = builder.add_access(code_block, C_name, block.debug_info());
     auto &C_out = builder.add_access(code_block, C_name, block.debug_info());
 
-    builder.add_computational_memlet(code_block, A_in, tasklet, "_in1", {out_syms[0], out_syms[2]}, iedge_A->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, B_in, tasklet, "_in2", {out_syms[1], out_syms[2]}, iedge_B->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, C_in, tasklet, "_in3", {out_syms[0], out_syms[1]}, oedge_C->base_type(), block.debug_info());
-    builder.add_computational_memlet(code_block, tasklet, "_out", C_out, {out_syms[0], out_syms[1]}, oedge_C->base_type(), block.debug_info());
+    builder.add_computational_memlet(code_block, A_in, tasklet, "_in1", subset_A, iedge_A->base_type(), block.debug_info());
+    builder.add_computational_memlet(code_block, B_in, tasklet, "_in2", subset_B, iedge_B->base_type(), block.debug_info());
+    builder.add_computational_memlet(code_block, C_in, tasklet, "_in3", subset_C, oedge_C->base_type(), block.debug_info());
+    builder.add_computational_memlet(code_block, tasklet, "_out", C_out, subset_C, oedge_C->base_type(), block.debug_info());
 
     // Cleanup old block
     builder.remove_memlet(block, *iedge_A);

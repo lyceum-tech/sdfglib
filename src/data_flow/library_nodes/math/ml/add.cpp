@@ -24,7 +24,9 @@ bool AddNode::expand_operation(
     const types::IType& input_type_a,
     const types::IType& input_type_b,
     const types::IType& output_type,
-    const data_flow::Subset& subset
+    const data_flow::Subset& subset_a,
+    const data_flow::Subset& subset_b,
+    const data_flow::Subset& subset_out
 ) {
     // Add code
     auto& code_block = builder.add_block(body);
@@ -32,9 +34,9 @@ bool AddNode::expand_operation(
     auto& input_node_b = builder.add_access(code_block, input_name_b);
     auto& output_node = builder.add_access(code_block, output_name);
     auto& tasklet = builder.add_tasklet(code_block, data_flow::TaskletCode::add, "_out", {"_in1", "_in2"});
-    builder.add_computational_memlet(code_block, input_node_a, tasklet, "_in1", subset, input_type_a);
-    builder.add_computational_memlet(code_block, input_node_b, tasklet, "_in2", subset, input_type_b);
-    builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset, output_type);
+    builder.add_computational_memlet(code_block, input_node_a, tasklet, "_in1", subset_a, input_type_a);
+    builder.add_computational_memlet(code_block, input_node_b, tasklet, "_in2", subset_b, input_type_b);
+    builder.add_computational_memlet(code_block, tasklet, "_out", output_node, subset_out, output_type);
 
     return true;
 }

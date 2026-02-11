@@ -133,6 +133,17 @@ bool ConvNode::expand(builder::StructuredSDFGBuilder& builder, analysis::Analysi
     }
 
     /************************
+     * Initialize output    *
+     ************************/
+    // Zero-initialize Y at the current output position before reduction
+    {
+        auto& init_block = builder.add_block(*last_scope, {}, block.debug_info());
+        auto& Y_init = builder.add_access(init_block, Y_name, block.debug_info());
+        auto& zero_tasklet = builder.add_tasklet(init_block, data_flow::TaskletCode::assign, "_out", {"0.0f"}, block.debug_info());
+        builder.add_computational_memlet(init_block, zero_tasklet, "_out", Y_init, out_subset, oedge_Y->base_type(), block.debug_info());
+    }
+
+    /************************
      * Reduction dimensions *
      ************************/
     // For convolution, we reduce over input channels and kernel dimensions.
@@ -326,17 +337,17 @@ std::unique_ptr<data_flow::DataFlowNode> ConvNode::
 }
 
 nlohmann::json ConvNodeSerializer::serialize(const data_flow::LibraryNode& library_node) {
-    const ConvNode& relu_node = static_cast<const ConvNode&>(library_node);
+    const ConvNode& conv_node = static_cast<const ConvNode&>(library_node);
     nlohmann::json j;
 
-    j["code"] = relu_node.code().value();
-    j["outputs"] = relu_node.outputs();
-    j["inputs"] = relu_node.inputs();
-    j["has_bias"] = relu_node.has_bias();
-    j["dilations"] = relu_node.dilations();
-    j["kernel_shape"] = relu_node.kernel_shape();
-    j["pads"] = relu_node.pads();
-    j["strides"] = relu_node.strides();
+    j["code"] = conv_node.code().value();
+    j["outputs"] = conv_node.outputs();
+    j["inputs"] = conv_node.inputs();
+    j["has_bias"] = conv_node.has_bias();
+    j["dilations"] = conv_node.dilations();
+    j["kernel_shape"] = conv_node.kernel_shape();
+    j["pads"] = conv_node.pads();
+    j["strides"] = conv_node.strides();
 
     return j;
 }
