@@ -24,6 +24,14 @@ AffineCoeffs affine_coefficients(Polynomial& poly, SymbolVec& symbols) {
     }
     coeffs[symbolic::symbol("__daisy_constant__")] = symbolic::zero();
 
+    // Build generator vector matching the polynomial's internal exponent ordering
+    auto& vars_set = poly->get_vars();
+    std::vector<symbolic::Symbol> gens;
+    gens.reserve(vars_set.size());
+    for (auto& v : vars_set) {
+        gens.push_back(SymEngine::rcp_static_cast<const SymEngine::Symbol>(v));
+    }
+
     auto& D = poly->get_poly().get_dict();
     for (auto& [exponents, coeff] : D) {
         // Check if sum of exponents is <= 1
@@ -32,7 +40,7 @@ AffineCoeffs affine_coefficients(Polynomial& poly, SymbolVec& symbols) {
         for (size_t i = 0; i < exponents.size(); i++) {
             auto& e = exponents[i];
             if (e > 0) {
-                symbol = symbols[i];
+                symbol = gens[i];
             }
             total_deg += e;
         }
